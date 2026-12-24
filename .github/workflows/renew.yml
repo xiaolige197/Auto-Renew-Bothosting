@@ -60,6 +60,8 @@ jobs:
       - name: 🚀 启动 Windows 版 sing-box 并运行续期
         shell: pwsh
         env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
