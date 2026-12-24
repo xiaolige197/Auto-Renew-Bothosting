@@ -27,6 +27,14 @@ Bot-hosting.net 免费容器自动续期（SeleniumBase UC 模式）
 import os, re, sys, time, random, json, requests, subprocess
 from seleniumbase import SB
 
+# Windows 控制台/CI 默认编码可能是 cp1252，打印中文和 emoji 会 UnicodeEncodeError；
+# 强制 stdout/stderr 用 UTF-8 输出（errors=replace 兜底）。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
 PASSWORD      = os.environ.get("PASSWORD") or ""        # 主用密码登录方式, 失败时才使用,必须填写
@@ -49,6 +57,15 @@ if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
     sys.exit(1)
 
+def _tg_proxies():
+    """Telegram 通知是否走本地代理（默认跟随 IS_PROXY/PROXY_SERVER，也可用 TG_PROXY 单独指定）。"""
+    proxy = (os.environ.get("TG_PROXY") or "").strip()
+    if not proxy and os.environ.get("IS_PROXY", "false").lower() == "true":
+        proxy = (os.environ.get("PROXY_SERVER") or "").strip() or "http://127.0.0.1:1080"
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
 # 发送tg通知
 def send_telegram_message(message: str):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -56,7 +73,8 @@ def send_telegram_message(message: str):
         return
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     try:
-        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
+        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message},
+                      proxies=_tg_proxies(), timeout=15)
         print("✅ Telegram 通知已发送")
     except Exception as e:
         print(f"❌ Telegram 发送失败: {e}")
@@ -588,6 +606,34 @@ def _gui_click(sb, box) -> bool:
     except Exception:
         pass
     print(f"🖱️ PyAutoGUI 屏幕坐标点击 Turnstile ({sx}, {sy})")
+    # 确保 Chrome 窗口在前台（Windows 上如果别的窗口有焦点，PyAutoGUI 可能点到别处）
+    try:
+        sb.driver.switch_to.window(sb.driver.current_window_handle)
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                found = []
+                Proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+                def _cb(hwnd, lparam):
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    cls = ctypes.create_unicode_buffer(256)
+                    user32.GetClassNameW(hwnd, cls, 256)
+                    if cls.value == "Chrome_WidgetWin_1":
+                        found.append(hwnd)
+                    return True
+
+                user32.EnumWindows(Proc(_cb), 0)
+                for hwnd in found:
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+    except Exception:
+        pass
     disconnected = False
     try:
         try:
