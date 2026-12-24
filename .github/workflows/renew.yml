@@ -2,12 +2,12 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    - cron: '00 22 */2 * *'
   workflow_dispatch:
 
 jobs:
   Renew-bot:
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     permissions:
       actions: write
       contents: read
@@ -20,40 +20,61 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和 Python 依赖
+      - name: 🛠️ 安装 Python 依赖
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests
-          seleniumbase install chromedriver
+          python -m pip install --upgrade pip
+          pip install seleniumbase requests PySocks
 
-      - name: ⚙ 设置代理 (sing-box)
-        continue-on-error: true
+      - name: ⚙ 生成 sing-box 配置 (复用 setup_proxy.sh)
+        shell: bash
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          curl.exe -sL https://main.ssss.nyc.mn/setup_proxy.sh -o setup_proxy.sh
+          bash setup_proxy.sh || true
+          ls -l sing-box-config.json
 
-      - name: 🚀 运行续期脚本
+      - name: 🚀 启动 Windows 版 sing-box 并运行续期
+        shell: pwsh
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          xvfb-run --auto-servernum python3 app.py
+          $ver = "1.13.16"
+          $url = "https://github.com/SagerNet/sing-box/releases/download/v$ver/sing-box-$ver-windows-amd64.zip"
+          Invoke-WebRequest -Uri $url -OutFile sb.zip
+          Expand-Archive sb.zip -DestinationPath sb -Force
+          $exe = (Get-ChildItem sb -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName
+          Start-Process -FilePath $exe -ArgumentList "run","-c","sing-box-config.json" -WindowStyle Hidden
+          Start-Sleep -Seconds 5
+          $ip = curl.exe -x socks5://127.0.0.1:1080 -s --max-time 15 https://api.ip.sb/ip
+          Write-Host "出口 IP: $ip"
+          $env:IS_PROXY = "true"
+          $env:PROXY_SERVER = "socks5://127.0.0.1:1080"
+          python app.py
+
+      - name: 📸 上传截图（失败排查）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots
+          path: |
+            turnstile_widget_*.png
+            bot_hosting_*.png
+          if-no-files-found: ignore
 
       - name: 🧽 清理进程和临时文件
         if: always()
+        shell: pwsh
         run: |
-          pkill -f sing-box || true
-          pkill -f chromedriver || true
-          pkill -f chrome || true
-          pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
+          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item sb,sb.zip,sing-box-config.json,sing-box.log,setup_proxy.sh -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
