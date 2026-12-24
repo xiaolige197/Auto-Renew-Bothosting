@@ -672,6 +672,97 @@ def is_captcha_error(text: str) -> bool:
     return any(k in low for k in ("turnstile", "captcha", "challenge", "security",
                                   "verification", "verify", "human", "cloudflare", "expired"))
 
+def close_extra_tabs(sb):
+    """广告可能新开标签页，关掉多余的标签并切回主窗口。"""
+    try:
+        main = sb.driver.current_window_handle
+        for h in sb.driver.window_handles:
+            if h != main:
+                sb.driver.switch_to.window(h)
+                sb.driver.close()
+        sb.driver.switch_to.window(main)
+    except Exception:
+        try:
+            sb.driver.switch_to.default_content()
+        except Exception:
+            pass
+
+def dismiss_ad_overlay(sb):
+    """关闭 Google AdSense vignette 插屏广告（bot-hosting 账单页 URL 会带 #google_vignette），
+    避免遮罩挡住页面导致续期按钮点不到/点击被拦截。"""
+    try:
+        close_extra_tabs(sb)
+        is_ad = False
+        try:
+            url = sb.get_current_url() or ""
+            is_ad = "google_vignette" in url
+        except Exception:
+            pass
+        if not is_ad:
+            is_ad = js(sb, r"""
+              return !!document.querySelector('#google_vignette, [id*="google_vignette"], ins.adsbygoogle');
+            """, False)
+        if not is_ad:
+            return False
+
+        print("🧹 检测到广告遮罩，尝试关闭...")
+        # 1) 直接点可见的 Close 按钮
+        for sel in ('button:contains("Close")', 'button:contains("关闭")',
+                    '[aria-label="Close"]', '[aria-label*="close" i]',
+                    '[title="Close"]', 'div[role="button"]:contains("Close")'):
+            try:
+                if sb.is_element_visible(sel):
+                    sb.click(sel, timeout=2)
+                    print(f"✅ 已点击广告关闭按钮: {sel}")
+                    sb.sleep(1)
+                    break
+            except Exception:
+                pass
+        # 2) 关闭按钮在广告 iframe 内：切进去找 Close 点一下
+        try:
+            frames = sb.driver.find_elements(
+                "css selector", 'iframe[id*="google_vignette"], iframe[src*="googleads"], iframe[src*="doubleclick"]')
+            for fr in frames:
+                try:
+                    sb.driver.switch_to.frame(fr)
+                    clicked = js(sb, r"""
+                      var btns = document.querySelectorAll('button, [role="button"], [aria-label*="close" i], [title*="close" i]');
+                      for (var i = 0; i < btns.length; i++) {
+                        var el = btns[i], r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) { el.click(); return true; }
+                      }
+                      return false;
+                    """, False)
+                    sb.driver.switch_to.default_content()
+                    if clicked:
+                        print("✅ 已在广告 iframe 内点击关闭")
+                        break
+                except Exception:
+                    try:
+                        sb.driver.switch_to.default_content()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # 3) JS 移除遮罩元素并恢复滚动、去掉 #google_vignette
+        removed = js(sb, r"""
+          var n = 0;
+          document.querySelectorAll('ins.adsbygoogle, #google_vignette, [id*="google_vignette"], [class*="vignette"]').forEach(function (el) {
+            try { el.remove(); n++; } catch (e) {}
+          });
+          try { document.documentElement.style.overflow = ''; document.body.style.overflow = ''; } catch (e) {}
+          if (location.hash.indexOf('google_vignette') >= 0) {
+            history.replaceState(null, '', location.pathname + location.search);
+          }
+          return n;
+        """, 0)
+        sb.sleep(1)
+        print(f"🧹 广告遮罩清理完成 (移除元素 {removed} 个)")
+        return True
+    except Exception as e:
+        print(f"⚠️ 关闭广告遮罩失败: {type(e).__name__}: {str(e)[:100]}")
+        return False
+
 def login_with_password(sb):
     """返回 (是否登录成功, 失败原因)。"""
     for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
@@ -686,6 +777,7 @@ def login_with_password(sb):
             sb.sleep(2)
             apply_timezone(sb, BROWSER_TIMEZONE)
             apply_page_hooks(sb)  # 监听登录接口 + 指纹伪装（每次 open 后注入）
+            dismiss_ad_overlay(sb)  # 关掉可能出现的广告遮罩
 
             sb.wait_for_element_visible('input[type="email"]', timeout=20)
             print("📧 填写邮箱...")
@@ -758,6 +850,7 @@ def login_with_password(sb):
             sb.open(BILLINGS_URL)
             sb.wait_for_ready_state_complete()
             sb.sleep(2)
+            dismiss_ad_overlay(sb)  # 账单页可能弹出 Google vignette 广告遮罩
             current_url = sb.get_current_url()
             current_title = sb.get_title()
             print(f"📝 当前URL: {current_url}, Title: {current_title}")
@@ -905,6 +998,7 @@ def main():
 
         # 提取当前到期日期
         sb.sleep(3)
+        dismiss_ad_overlay(sb)  # 广告可能延迟加载，再清一次
         try:
             page_source = sb.get_page_text() + "\n" + sb.get_page_source()
         except Exception:
@@ -946,7 +1040,14 @@ def main():
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
-                sb.click(outer_renew_selector)
+                dismiss_ad_overlay(sb)  # 点击前再确认一次广告遮罩已关闭
+                try:
+                    sb.click(outer_renew_selector)
+                except Exception as e1:
+                    print(f"⚠️ 首次点击续期按钮失败（可能被广告拦截），清理后重试: {str(e1)[:120]}")
+                    dismiss_ad_overlay(sb)
+                    sb.sleep(1)
+                    sb.click(outer_renew_selector)
                 sb.sleep(15)  # 等待模态框加载
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
@@ -971,6 +1072,7 @@ def main():
             modal_button_clicked = False
             try:
                 selector = 'div[role="dialog"] button.btn-primary'
+                dismiss_ad_overlay(sb)
                 sb.click(selector, timeout=8)
                 modal_button_clicked = True
                 print("✅ 已点击续期按钮")
@@ -982,6 +1084,7 @@ def main():
             print("⏳ 等待新的过期时间...")
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
+            dismiss_ad_overlay(sb)  # 刷新后也可能再次出现广告遮罩
 
             # 提取新的到期日期和倒计时
             try:
