@@ -151,6 +151,54 @@ window.__bhAuth = null;
 })();
 """
 
+# 指纹伪装：Linux/Xvfb 下的 WebGL 渲染器为 SwiftShader、navigator.platform 为 Linux，
+# 与 Windows 用户差异明显，是 Turnstile 风控的重要信号。这里做最小化一致性伪装。
+# 注意：UC 模式下 execute_cdp_cmd 的临时会话无法持久化 UA/脚本覆盖，所以页面级伪装
+# 用 js() 在每次 open 之后注入；UA 用 SB(agent=...) 启动参数设置。
+def build_stealth_js(major: str) -> str:
+    return r"""
+(function () {
+  try {
+    Object.defineProperty(Navigator.prototype, 'platform', {
+      get: function () { return 'Win32'; }, configurable: true
+    });
+    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {
+      get: function () { return 8; }, configurable: true
+    });
+    Object.defineProperty(Navigator.prototype, 'deviceMemory', {
+      get: function () { return 8; }, configurable: true
+    });
+    if (window.NavigatorUAData) {
+      try {
+        Object.defineProperty(NavigatorUAData.prototype, 'platform', {
+          get: function () { return 'Windows'; }, configurable: true
+        });
+        Object.defineProperty(NavigatorUAData.prototype, 'brands', {
+          get: function () {
+            return [{brand: 'Not?A_Brand', version: '24'},
+                    {brand: 'Chromium', version: '%MAJOR%'},
+                    {brand: 'Google Chrome', version: '%MAJOR%'}];
+          }, configurable: true
+        });
+      } catch (e) {}
+    }
+    var vendor = 'Google Inc. (NVIDIA)';
+    var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB Direct3D11 vs_5_0 ps_5_0, D3D11)';
+    function patch(proto) {
+      if (!proto || !proto.getParameter) return;
+      var orig = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 37445) return vendor;
+        if (p === 37446) return renderer;
+        return orig.apply(this, arguments);
+      };
+    }
+    if (window.WebGLRenderingContext) patch(WebGLRenderingContext.prototype);
+    if (window.WebGL2RenderingContext) patch(WebGL2RenderingContext.prototype);
+  } catch (e) {}
+})();
+""".replace("%MAJOR%", str(major))
+
 # Turnstile token：用官方 getResponse()（无参取最后一个 widget，或按 CDP 穿透得到的 widgetId），
 # 最后兜底隐藏域。不修改 Cloudflare 的 API 对象。
 TURNSTILE_TOKEN_JS = r"""
@@ -259,8 +307,7 @@ def diag_turnstile_dom(sb, errors=None):
             print("   [diag][exec-error] " + str(err)[:200])
 
 def maybe_screenshot(sb, prefix="bot_hosting_failed"):
-    if not DEBUG_SCREENSHOT:
-        return
+    """失败时保存整页截图（无条件保存，便于排查；GitHub Actions 需 upload-artifact 才能看到文件）。"""
     try:
         path = f"{prefix}_{int(time.time())}.png"
         sb.save_screenshot(path)
@@ -283,7 +330,8 @@ def capture_widget_screenshot(sb, prefix="turnstile_widget"):
             path = f"{prefix}_{int(time.time())}.png"
             with open(path, "wb") as f:
                 f.write(base64.b64decode(data))
-            print(f"📸 已保存 Turnstile 组件截图: {path}")
+            print(f"📸 已保存 Turnstile 组件截图: {path} "
+                  f"(GitHub Actions 需用 actions/upload-artifact 才能下载查看)")
     except Exception as e:
         print(f"⚠️ 组件截图失败: {type(e).__name__}: {str(e)[:120]}")
 
@@ -346,11 +394,36 @@ def turnstile_box_cdp(sb):
         "widgetId": widget_id,
     }
 
-def install_hooks(sb):
+def apply_page_hooks(sb):
+    """在当前文档注入：登录接口监听 + 指纹伪装。
+    UC 模式下 execute_cdp_cmd 是临时会话，Page.addScriptToEvaluateOnNewDocument
+    不会对新页面生效，所以改为每次 open 之后用 js() 直接注入当前文档。"""
     try:
-        _cdp_cmd(sb, "Page.addScriptToEvaluateOnNewDocument", {"source": INIT_HOOK_JS})
+        js(sb, INIT_HOOK_JS, None)
     except Exception as e:
         print(f"⚠️ 注入登录响应监听钩子失败（不影响主流程）: {type(e).__name__}: {str(e)[:120]}")
+    if os.environ.get("SPOOF_FINGERPRINT", "true").lower() not in ("1", "true", "yes", "on"):
+        return
+    try:
+        ua = js(sb, "return navigator.userAgent;", "") or ""
+        m = re.search(r"Chrome/(\d+)", ua)
+        major = m.group(1) if m else "131"
+        js(sb, build_stealth_js(major), None)
+        print(f"🎭 已注入指纹伪装 (platform=Win32, WebGL=NVIDIA, hc/dm=8, Chrome {major})")
+    except Exception as e:
+        print(f"⚠️ 注入指纹伪装脚本失败: {type(e).__name__}: {str(e)[:120]}")
+
+def detect_chrome_major() -> str:
+    """启动前探测本机 Chrome 主版本，用于构造匹配的 Windows UA。"""
+    for exe in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+        try:
+            out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"(\d+)\.", out)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+    return "131"
 
 def remember_widget_id(sb, box):
     """把 CDP 穿透拿到的 widgetId 写到页面全局，供 getResponse(widgetId) 使用。"""
@@ -425,6 +498,17 @@ def _gui_click(sb, box) -> bool:
     if HEADLESS:
         return False
     sx, sy = viewport_to_screen(sb, box["cx"], box["cy"])
+    # Windows 高 DPI 缩放：pyautogui 用物理像素，JS 坐标是 DIP
+    try:
+        import pyautogui
+        screen_w_js = js(sb, "return screen.width;", 0) or 0
+        if screen_w_js:
+            ratio = pyautogui.size().width / float(screen_w_js)
+            if 0.4 < ratio < 2.6 and abs(ratio - 1.0) > 0.02:
+                sx, sy = int(round(sx * ratio)), int(round(sy * ratio))
+                print(f"🖥️ 检测到 DPI 缩放 {ratio:.2f}，修正点击坐标 ({sx}, {sy})")
+    except Exception:
+        pass
     print(f"🖱️ PyAutoGUI 屏幕坐标点击 Turnstile ({sx}, {sy})")
     disconnected = False
     try:
@@ -538,6 +622,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
     if not wait_turnstile_present(sb, timeout=15):
         print(f"❌ {tag}组件未出现")
         diag_turnstile_dom(sb)
+        capture_widget_screenshot(sb, "turnstile_missing")
         maybe_screenshot(sb, "bot_hosting_no_turnstile")
         return bool(turnstile_token(sb))
 
@@ -600,6 +685,7 @@ def login_with_password(sb):
             sb.wait_for_ready_state_complete()
             sb.sleep(2)
             apply_timezone(sb, BROWSER_TIMEZONE)
+            apply_page_hooks(sb)  # 监听登录接口 + 指纹伪装（每次 open 后注入）
 
             sb.wait_for_element_visible('input[type="email"]', timeout=20)
             print("📧 填写邮箱...")
@@ -782,6 +868,11 @@ def main():
     if extra_args:
         chromium_args.extend(a.strip() for a in extra_args.split(",") if a.strip())
     sb_kwargs["chromium_arg"] = ",".join(chromium_args)
+    # Windows UA（与页面级 platform/WebGL 伪装保持一致；SPOOF_FINGERPRINT=false 可关闭）
+    if os.environ.get("SPOOF_FINGERPRINT", "true").lower() in ("1", "true", "yes", "on"):
+        _major = detect_chrome_major()
+        sb_kwargs["agent"] = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                              f"(KHTML, like Gecko) Chrome/{_major}.0.0.0 Safari/537.36")
     user_data_dir = (os.environ.get("USER_DATA_DIR") or "").strip()
     if user_data_dir:
         sb_kwargs["user_data_dir"] = user_data_dir
@@ -792,7 +883,6 @@ def main():
         print("🍭 未使用代理，直连访问")
 
     with SB(**sb_kwargs) as sb:
-        install_hooks(sb)  # 必须在 open 之前注入
         try:
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
