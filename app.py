@@ -151,58 +151,20 @@ window.__bhAuth = null;
 })();
 """
 
-# 指纹伪装：Linux/Xvfb 下的 WebGL 渲染器为 SwiftShader、navigator.platform 为 Linux，
-# 与 Windows 用户差异明显，是 Turnstile 风控的重要信号。这里做最小化一致性伪装。
-# 注意：UC 模式下 execute_cdp_cmd 的临时会话无法持久化 UA/脚本覆盖，所以页面级伪装
-# 用 js() 在每次 open 之后注入；UA 用 SB(agent=...) 启动参数设置。
+# 指纹伪装（只改纯 JS 侧、不会与 HTTP 头冲突的信号）：
+#  - Xvfb 下 WebGL 渲染器是 SwiftShader、硬件并发/内存偏低、屏幕 1280x1024，容易被风控；
+#  - 不改 UA / navigator.platform / userAgentData：Chrome 的 --user-agent 不会同步
+#    Sec-CH-UA-Platform 请求头（实测仍为 "Linux"），改 JS 反而造成头与页面矛盾。
 def build_stealth_js(major: str) -> str:
     return r"""
 (function () {
   try {
-    Object.defineProperty(Navigator.prototype, 'platform', {
-      get: function () { return 'Win32'; }, configurable: true
-    });
     Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {
       get: function () { return 8; }, configurable: true
     });
     Object.defineProperty(Navigator.prototype, 'deviceMemory', {
       get: function () { return 8; }, configurable: true
     });
-    if (window.NavigatorUAData) {
-      try {
-        Object.defineProperty(NavigatorUAData.prototype, 'platform', {
-          get: function () { return 'Windows'; }, configurable: true
-        });
-        Object.defineProperty(NavigatorUAData.prototype, 'brands', {
-          get: function () {
-            return [{brand: 'Not?A_Brand', version: '24'},
-                    {brand: 'Chromium', version: '%MAJOR%'},
-                    {brand: 'Google Chrome', version: '%MAJOR%'}];
-          }, configurable: true
-        });
-        if (NavigatorUAData.prototype.getHighEntropyValues) {
-          var origHEV = NavigatorUAData.prototype.getHighEntropyValues;
-          NavigatorUAData.prototype.getHighEntropyValues = function (hints) {
-            return origHEV.apply(this, arguments).then(function (v) {
-              try {
-                v.platform = 'Windows';
-                v.platformVersion = '10.0.0';
-                v.architecture = 'x86';
-                v.bitness = '64';
-                v.model = '';
-                v.uaFullVersion = v.uaFullVersion || '%MAJOR%.0.0.0';
-                v.fullVersionList = [
-                  {brand: 'Not?A_Brand', version: '24.0.0.0'},
-                  {brand: 'Chromium', version: '%MAJOR%.0.0.0'},
-                  {brand: 'Google Chrome', version: '%MAJOR%.0.0.0'}
-                ];
-              } catch (e) {}
-              return v;
-            });
-          };
-        }
-      } catch (e) {}
-    }
     try {
       if (window.screen && screen.width < 1600) {
         Object.defineProperty(Screen.prototype, 'width', {get: function () { return 1920; }, configurable: true});
@@ -217,7 +179,7 @@ def build_stealth_js(major: str) -> str:
       });
     } catch (e) {}
     var vendor = 'Google Inc. (NVIDIA)';
-    var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB Direct3D11 vs_5_0 ps_5_0, D3D11)';
+    var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 535.104.05)';
     function patch(proto) {
       if (!proto || !proto.getParameter) return;
       var orig = proto.getParameter;
@@ -443,7 +405,7 @@ def apply_page_hooks(sb):
         m = re.search(r"Chrome/(\d+)", ua)
         major = m.group(1) if m else "131"
         js(sb, build_stealth_js(major), None)
-        print(f"🎭 已注入指纹伪装 (platform=Win32, WebGL=NVIDIA, hc/dm=8, Chrome {major})")
+        print(f"🎭 已注入 JS 指纹伪装 (WebGL=NVIDIA-Linux, hc/dm=8, 屏幕=1920x1080, languages=en-US/en, Chrome {major})")
     except Exception as e:
         print(f"⚠️ 注入指纹伪装脚本失败: {type(e).__name__}: {str(e)[:120]}")
 
@@ -906,16 +868,14 @@ def main():
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
     # 软件 WebGL：Xvfb/无 GPU 环境下默认没有 WebGL，是 Turnstile 的明显自动化特征
     chromium_args = ["--enable-unsafe-swiftshader",
-                     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+                     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                     "--disable-dev-shm-usage"]  # Docker/青龙容器 /dev/shm 太小，避免 Chrome 崩溃
     extra_args = (os.environ.get("EXTRA_CHROMIUM_ARGS") or "").strip()
     if extra_args:
         chromium_args.extend(a.strip() for a in extra_args.split(",") if a.strip())
     sb_kwargs["chromium_arg"] = ",".join(chromium_args)
-    # Windows UA（与页面级 platform/WebGL 伪装保持一致；SPOOF_FINGERPRINT=false 可关闭）
-    if os.environ.get("SPOOF_FINGERPRINT", "true").lower() in ("1", "true", "yes", "on"):
-        _major = detect_chrome_major()
-        sb_kwargs["agent"] = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                              f"(KHTML, like Gecko) Chrome/{_major}.0.0.0 Safari/537.36")
+    # 注意：不要用 SB(agent=Windows UA) 伪装——Chrome 的 --user-agent 不会同步
+    # Sec-CH-UA-Platform 请求头（仍为 "Linux"），UA 与客户端提示头矛盾反而会被风控。
     user_data_dir = (os.environ.get("USER_DATA_DIR") or "").strip()
     if user_data_dir:
         sb_kwargs["user_data_dir"] = user_data_dir
