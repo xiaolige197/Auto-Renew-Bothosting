@@ -191,6 +191,23 @@ def build_stealth_js(major: str) -> str:
     }
     if (window.WebGLRenderingContext) patch(WebGLRenderingContext.prototype);
     if (window.WebGL2RenderingContext) patch(WebGL2RenderingContext.prototype);
+    // 无头/容器环境没有音频设备，enumerateDevices 返回空数组；补上常见的音频设备
+    try {
+      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+        var fakeDevs = [
+          {deviceId: 'default', kind: 'audioinput', label: '', groupId: 'default'},
+          {deviceId: 'communications', kind: 'audioinput', label: '', groupId: 'default'},
+          {deviceId: 'default', kind: 'audiooutput', label: '', groupId: 'default'},
+          {deviceId: 'communications', kind: 'audiooutput', label: '', groupId: 'default'}
+        ];
+        navigator.mediaDevices.enumerateDevices = function () {
+          return origEnum().then(function (list) {
+            return (list && list.length) ? list : fakeDevs;
+          }).catch(function () { return fakeDevs; });
+        };
+      }
+    } catch (e) {}
   } catch (e) {}
 })();
 """.replace("%MAJOR%", str(major))
@@ -248,6 +265,33 @@ return {
   cy: Math.round(r.top + r.height / 2),
   x: Math.round(r.left), y: Math.round(r.top),
   w: Math.round(r.width), h: Math.round(r.height)
+};
+"""
+
+# 不依赖 CDP 的定位方式：登录页里 Turnstile 挂载容器是 light DOM 的
+# <div style="display:flex; min-height:65px; justify-content:center">，
+# 300x65 的 iframe 在其中水平居中、顶部对齐。这样点击前完全不用 CDP 遍历 DOM，
+# 减少被 Cloudflare 检测到 DevTools/DOM 检查的机会。
+TS_BOX_JS = r"""
+var c = document.querySelector('form div[style*="min-height: 65px"]');
+if (!c) {
+  var all = document.querySelectorAll('div[style*="min-height: 65px"]');
+  for (var i = 0; i < all.length; i++) {
+    var rr = all[i].getBoundingClientRect();
+    if (rr.width > 50 && rr.height > 30) { c = all[i]; break; }
+  }
+}
+if (!c) return null;
+var r = c.getBoundingClientRect();
+if (r.width < 50 || r.height < 20) return null;
+var w = Math.min(300, Math.round(r.width));
+var h = 65;
+var left = r.left + Math.max(0, (r.width - w) / 2);
+var top = r.top;
+return {
+  x: Math.round(left), y: Math.round(top), w: w, h: h,
+  cx: Math.round(left + 24), cy: Math.round(top + h / 2),
+  widgetId: ''
 };
 """
 
@@ -314,7 +358,7 @@ def maybe_screenshot(sb, prefix="bot_hosting_failed"):
 def capture_widget_screenshot(sb, prefix="turnstile_widget"):
     """用 CDP 截取 Turnstile 组件区域，便于判断是未点击、验证中还是报错状态。"""
     try:
-        box = turnstile_box_cdp(sb)
+        box = turnstile_box(sb)
         if not box:
             return
         clip = {"x": max(0, box["x"] - 5), "y": max(0, box["y"] - 5),
@@ -390,6 +434,16 @@ def turnstile_box_cdp(sb):
         "widgetId": widget_id,
     }
 
+def turnstile_box(sb):
+    """优先用 light DOM 容器坐标（不触发 CDP DOM 检查），失败再用 CDP 穿透兜底。"""
+    box = js(sb, TS_BOX_JS, None)
+    if box:
+        return box
+    try:
+        return turnstile_box_cdp(sb)
+    except Exception:
+        return None
+
 def apply_page_hooks(sb):
     """在当前文档注入：登录接口监听 + 指纹伪装。
     UC 模式下 execute_cdp_cmd 是临时会话，Page.addScriptToEvaluateOnNewDocument
@@ -434,7 +488,7 @@ def wait_turnstile_present(sb, timeout=15):
         if js(sb, TURNSTILE_EXISTS_JS, False):
             return True
         try:
-            box = turnstile_box_cdp(sb)
+            box = turnstile_box(sb)
             if box:
                 remember_widget_id(sb, box)
                 return True
@@ -536,7 +590,7 @@ def _gui_click(sb, box) -> bool:
 def _cdp_human_click(sb, box=None) -> bool:
     """用视口坐标 + CDP 真人鼠标轨迹点击 Turnstile（headless 兜底）。"""
     if not box:
-        box = turnstile_box_cdp(sb) or js(sb, TS_COORDS_JS, None)
+        box = turnstile_box(sb) or js(sb, TS_COORDS_JS, None)
     if not box:
         print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
         diag_turnstile_dom(sb)
@@ -565,14 +619,14 @@ def _cdp_human_click(sb, box=None) -> bool:
     return True
 
 def click_turnstile(sb) -> bool:
-    """新版 Turnstile 在 closed shadow root 中：CDP 穿透定位 -> 断开驱动 + PyAutoGUI 点击。"""
+    """定位 Turnstile（light DOM 容器坐标优先，CDP 穿透兜底）-> 断开驱动 + PyAutoGUI 点击。"""
     box = None
     try:
-        box = turnstile_box_cdp(sb)
+        box = turnstile_box(sb)
     except Exception as e:
-        print(f"⚠️ CDP 穿透定位 Turnstile 失败: {type(e).__name__}: {str(e)[:120]}")
+        print(f"⚠️ 定位 Turnstile 失败: {type(e).__name__}: {str(e)[:120]}")
     if box:
-        print(f"🎯 已通过 CDP 穿透定位 Turnstile iframe: {box}")
+        print(f"🎯 已定位 Turnstile: {box}")
         remember_widget_id(sb, box)
         # 首选：UC 模式标准做法（断开 chromedriver 后用 PyAutoGUI 系统级点击）
         if not HEADLESS and _gui_click(sb, box):
@@ -607,9 +661,39 @@ def click_turnstile(sb) -> bool:
     return _cdp_human_click(sb)
 
 def reset_turnstile(sb):
-    js(sb, "try { if (window.turnstile && window.turnstile.reset) {"
-           " if (window.__bhWidgetId) window.turnstile.reset(window.__bhWidgetId);"
-           " else window.turnstile.reset(); } } catch(e) {} return true;", True)
+    """注意：turnstile.reset() 不带参数不会生效（内部按 widgetId/容器查找），
+    要传挂载容器元素或 widgetId。"""
+    js(sb, r"""
+      try {
+        if (window.turnstile && window.turnstile.reset) {
+          var c = document.querySelector('form div[style*="min-height: 65px"]');
+          if (c) { window.turnstile.reset(c); }
+          else if (window.__bhWidgetId) { window.turnstile.reset(window.__bhWidgetId); }
+          else {
+            var d = document.querySelector('div[style*="min-height: 65px"]');
+            if (d) window.turnstile.reset(d);
+          }
+        }
+      } catch (e) {}
+      return true;
+    """, True)
+
+def widget_signature(sb):
+    """截取 Turnstile 组件区域并返回内容签名，用来判断点击是否真的落在复选框上。"""
+    try:
+        box = turnstile_box(sb)
+        if not box:
+            return None
+        clip = {"x": max(0, box["x"] - 5), "y": max(0, box["y"] - 5),
+                "width": box["w"] + 10, "height": box["h"] + 10, "scale": 1}
+        r = _cdp_cmd(sb, "Page.captureScreenshot", {"format": "png", "clip": clip})
+        data = (r or {}).get("data") or ""
+        if not data:
+            return None
+        import hashlib
+        return hashlib.md5(data.encode()).hexdigest()[:12]
+    except Exception:
+        return None
 
 def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
     if turnstile_token(sb):
@@ -628,7 +712,15 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
         attempt += 1
         print(f"🛡️ {tag} 第 {attempt}/{TURNSTILE_MAX_ATTEMPTS} 次人机验证...")
         sb.sleep(first_wait if attempt == 1 else 1.5)
+        sig_before = widget_signature(sb)
         click_turnstile(sb)
+        sb.sleep(2)
+        sig_after = widget_signature(sb)
+        if sig_before and sig_after:
+            if sig_before == sig_after:
+                print("⚠️ 点击后 Turnstile 组件画面未变化（可能没点中复选框）")
+            else:
+                print("ℹ️ Turnstile 组件画面已变化（点击已生效，等待验证结果）")
 
         poll_end = time.time() + (12 if attempt < TURNSTILE_MAX_ATTEMPTS else 15)
         while time.time() < poll_end:
@@ -962,7 +1054,8 @@ def main():
     # 软件 WebGL：Xvfb/无 GPU 环境下默认没有 WebGL，是 Turnstile 的明显自动化特征
     chromium_args = ["--enable-unsafe-swiftshader",
                      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                     "--disable-dev-shm-usage"]  # Docker/青龙容器 /dev/shm 太小，避免 Chrome 崩溃
+                     "--disable-dev-shm-usage",
+                     "--disable-quic"]  # 防止 QUIC(UDP) 绕过 socks5 代理直连暴露 runner 真实 IP  # Docker/青龙容器 /dev/shm 太小，避免 Chrome 崩溃
     extra_args = (os.environ.get("EXTRA_CHROMIUM_ARGS") or "").strip()
     if extra_args:
         chromium_args.extend(a.strip() for a in extra_args.split(",") if a.strip())
