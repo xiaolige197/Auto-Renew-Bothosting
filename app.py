@@ -14,9 +14,10 @@ Bot-hosting.net 免费容器自动续期（SeleniumBase UC 模式）
   2. 旧版用 xdotool 按估算的屏幕坐标猛点同一位置（无真人鼠标轨迹、坐标
      在 Xvfb 下容易偏移），会被 Cloudflare 判定为自动化并反复使挑战失效。
      现在先 CDP 穿透拿到精确视口坐标，换算成屏幕坐标后按 UC 模式标准做法：
-     断开 chromedriver -> PyAutoGUI 系统级鼠标点击 -> 重连；点击期间没有
-     CDP/WebDriver 连接，不会触发 Turnstile 的 600010 挑战失败。
-     headless 模式兜底用 CDP Input 轨迹点击。每次失败后 reset 组件换新挑战。
+     断开 chromedriver -> PyAutoGUI 曲线轨迹鼠标点击 -> 重连；点击期间没有
+     CDP/WebDriver 连接。同时启用软件 WebGL（--enable-unsafe-swiftshader，
+     否则 Xvfb 下 WebGL=none 是明显自动化特征）、按出口 IP 匹配浏览器时区、
+     模拟人类鼠标轨迹；headless 模式兜底用 CDP Input 轨迹点击。
   3. 旧版提交后直接 sb.open('/dash/billings')，把登录失败导致的
      '?error=disconnect' 重定向误判成登录流程问题；现在监听
      POST /api/auth/email 的真实响应、等待离开 /login、支持 2FA 识别，
@@ -41,6 +42,8 @@ HEADLESS   = os.environ.get("HEADLESS", "false").lower() == "true"
 TURNSTILE_MAX_ATTEMPTS = max(1, int(os.environ.get("TURNSTILE_MAX_ATTEMPTS", "3")))
 LOGIN_MAX_ATTEMPTS     = max(1, int(os.environ.get("LOGIN_MAX_ATTEMPTS", "2")))
 DEBUG_SCREENSHOT = os.environ.get("DEBUG_SCREENSHOT", "false").lower() == "true"
+# 浏览器时区：默认按出口 IP 自动匹配（Cloudflare 会比对 IP 地理与时区），也可用环境变量覆盖
+BROWSER_TIMEZONE = (os.environ.get("BROWSER_TIMEZONE") or "").strip()
 
 if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
@@ -88,16 +91,21 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
 
 # ---------- 基础工具 ----------
 def js(sb, script, default=None, errors=None):
-    """在页面执行 JS；统一包成 IIFE，兼容 WebDriver.execute_script 与 sb.cdp.evaluate。"""
-    wrapped = "(function(){\n" + script + "\n})()"
+    """在页面执行 JS；兼容 WebDriver.execute_script 与 sb.cdp.evaluate。
+
+    注意：WebDriver 的 execute_script 会把脚本当函数体执行，所以必须写成
+    'return (function(){...})();' 才能拿到返回值；而 sb.cdp.evaluate 只接受
+    表达式，因此两条路径分别处理。
+    """
+    iife = "(function(){\n" + script + "\n})()"
     try:
-        result = sb.execute_script(wrapped)
+        result = sb.execute_script("return " + iife + ";")
         return default if result is None else result
     except Exception as e:
         if errors is not None:
             errors.append(f"execute_script: {type(e).__name__}: {e}")
         try:
-            result = sb.cdp.evaluate(wrapped)
+            result = sb.cdp.evaluate(iife)
             return default if result is None else result
         except Exception as e2:
             if errors is not None:
@@ -389,6 +397,28 @@ def viewport_to_screen(sb, vx, vy):
     top_bar = max(0.0, oh - ih)
     return int(round(vx + sx + left_border)), int(round(vy + sy + top_bar))
 
+def _human_pyautogui_click(sx, sy):
+    """带曲线轨迹、随机停顿和小幅抖动的 PyAutoGUI 点击，比直线 moveTo 更像真人。"""
+    import pyautogui
+    for _ in range(random.randint(2, 4)):
+        pyautogui.moveTo(random.randint(max(0, sx - 420), sx + 420),
+                         random.randint(max(0, sy - 260), sy + 260),
+                         random.uniform(0.15, 0.45), pyautogui.easeInOutQuad)
+        time.sleep(random.uniform(0.08, 0.25))
+    start = pyautogui.position()
+    ctrl = (start[0] + random.randint(-160, 160), start[1] + random.randint(-120, 120))
+    steps = random.randint(25, 40)
+    for i in range(steps + 1):
+        t = i / steps
+        x = (1 - t) ** 2 * start[0] + 2 * (1 - t) * t * ctrl[0] + t ** 2 * sx
+        y = (1 - t) ** 2 * start[1] + 2 * (1 - t) * t * ctrl[1] + t ** 2 * sy
+        pyautogui.moveTo(x + random.uniform(-1.2, 1.2), y + random.uniform(-1.2, 1.2))
+        time.sleep(random.uniform(0.006, 0.018))
+    time.sleep(random.uniform(0.15, 0.4))
+    pyautogui.moveTo(sx + random.uniform(-1.5, 1.5), sy + random.uniform(-1.5, 1.5))
+    time.sleep(random.uniform(0.05, 0.15))
+    pyautogui.click()
+
 def _gui_click(sb, box) -> bool:
     """UC 模式标准做法：断开 chromedriver -> PyAutoGUI 系统级鼠标点击 -> 重连。
     点击时没有 CDP/WebDriver 连接，Turnstile 不会因为检测到自动化连接而报 600010。"""
@@ -406,17 +436,11 @@ def _gui_click(sb, box) -> bool:
         except Exception as e:
             print(f"⚠️ 断开驱动失败（继续尝试点击）: {type(e).__name__}: {str(e)[:100]}")
         try:
-            import pyautogui
+            _human_pyautogui_click(sx, sy)
         except ImportError:
-            try:
-                from seleniumbase.core.browser_launcher import install_pyautogui_if_missing
-                install_pyautogui_if_missing(sb.driver)
-            except Exception:
-                pass
-            import pyautogui
-        pyautogui.moveTo(sx, sy, 0.32, pyautogui.easeOutQuad)
-        time.sleep(0.06)
-        pyautogui.click(x=sx, y=sy)
+            from seleniumbase.core.browser_launcher import install_pyautogui_if_missing
+            install_pyautogui_if_missing(sb.driver)
+            _human_pyautogui_click(sx, sy)
         time.sleep(0.5)
         return True
     except Exception as e:
@@ -540,6 +564,8 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
             sb.sleep(3)
 
     print(f"❌ {tag}未通过")
+    print("💡 若组件显示 'Verification failed'，通常是出口 IP（数据中心/代理）被 Cloudflare 风控，"
+          "建议更换住宅 IP 或代理节点重试；已自动启用软件 WebGL、时区匹配与人类化鼠标轨迹。")
     diag_turnstile_dom(sb)
     capture_widget_screenshot(sb)
     maybe_screenshot(sb)
@@ -573,6 +599,7 @@ def login_with_password(sb):
             sb.open(LOGIN_URL)
             sb.wait_for_ready_state_complete()
             sb.sleep(2)
+            apply_timezone(sb, BROWSER_TIMEZONE)
 
             sb.wait_for_element_visible('input[type="email"]', timeout=20)
             print("📧 填写邮箱...")
@@ -667,6 +694,29 @@ def get_current_ip(proxy_server: str = "") -> str:
     response.raise_for_status()
     return response.text.strip()
 
+def lookup_timezone(ip: str, proxy_server: str = "") -> str:
+    """按出口 IP 推断时区（Cloudflare Turnstile 会比对 IP 地理与时区）。"""
+    if BROWSER_TIMEZONE:
+        return BROWSER_TIMEZONE
+    if not ip:
+        return ""
+    try:
+        proxies = {"http": proxy_server, "https": proxy_server} if proxy_server else None
+        r = requests.get(f"http://ip-api.com/json/{ip}?fields=timezone", proxies=proxies, timeout=10)
+        return str((r.json() or {}).get("timezone") or "")
+    except Exception:
+        return ""
+
+def apply_timezone(sb, tz: str):
+    if not tz:
+        return
+    try:
+        _cdp_cmd(sb, "Emulation.setTimezoneOverride", {"timezoneId": tz})
+        got = js(sb, "return Intl.DateTimeFormat().resolvedOptions().timeZone;", "")
+        print(f"🕒 浏览器时区: {tz} (实际 {got})")
+    except Exception as e:
+        print(f"⚠️ 设置浏览器时区失败: {type(e).__name__}: {str(e)[:100]}")
+
 # 时间格式化
 def format_countdown(countdown_str: str) -> str:
     try:
@@ -726,6 +776,15 @@ def main():
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    # 软件 WebGL：Xvfb/无 GPU 环境下默认没有 WebGL，是 Turnstile 的明显自动化特征
+    chromium_args = ["--enable-unsafe-swiftshader"]
+    extra_args = (os.environ.get("EXTRA_CHROMIUM_ARGS") or "").strip()
+    if extra_args:
+        chromium_args.extend(a.strip() for a in extra_args.split(",") if a.strip())
+    sb_kwargs["chromium_arg"] = ",".join(chromium_args)
+    user_data_dir = (os.environ.get("USER_DATA_DIR") or "").strip()
+    if user_data_dir:
+        sb_kwargs["user_data_dir"] = user_data_dir
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
         sb_kwargs["proxy"] = PROXY_SERVER
@@ -737,6 +796,11 @@ def main():
         try:
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
+            global BROWSER_TIMEZONE
+            if not BROWSER_TIMEZONE:
+                BROWSER_TIMEZONE = lookup_timezone(ip, PROXY_SERVER if IS_PROXY else "")
+            if BROWSER_TIMEZONE:
+                print(f"🕒 按出口 IP 匹配浏览器时区: {BROWSER_TIMEZONE}")
         except Exception as e:
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
