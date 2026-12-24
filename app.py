@@ -6,18 +6,19 @@ Bot-hosting.net 免费容器自动续期（SeleniumBase UC 模式）
 运行方式：xvfb-run --auto-servernum python3 app.py
 
 修复要点（相对旧版）：
-  1. 站点登录页使用 window.turnstile.render() 显式渲染 Turnstile，没有
-     input[name="cf-turnstile-response"]，旧版依赖的 token 读取不可靠；
-     现在注入 JS 钩子捕获回调 token，并同时兼容 getResponse() / 隐藏域。
+  1. 新版 Cloudflare Turnstile 把 iframe 挂在 closed shadow root 里，页面 JS 和
+     WebDriver 都看不到，也没有 input[name="cf-turnstile-response"]；
+     现在用 CDP DOM.getDocument(pierce=True) + DOM.getBoxModel 穿透拿到 iframe
+     的视口坐标和 widgetId，token 用官方 window.turnstile.getResponse() 读取。
+     不修改 window.turnstile 对象，避免触发 Cloudflare 反篡改检测。
   2. 旧版用 xdotool 按估算的屏幕坐标猛点同一位置（无真人鼠标轨迹、坐标
      在 Xvfb 下容易偏移），会被 Cloudflare 判定为自动化并反复使挑战失效。
-     现在优先用 SeleniumBase 官方 uc_gui_click_captcha()（真人轨迹 +
-     临时断开驱动检测），其次用 CDP 轨迹点击（视口坐标，无需换算屏幕偏移），
+     现在用 CDP Input.dispatchMouseEvent 按视口坐标发送带抖动的真人轨迹点击；
      每次失败后 reset 组件获取新挑战，最多 3 次。
   3. 旧版提交后直接 sb.open('/dash/billings')，把登录失败导致的
      '?error=disconnect' 重定向误判成登录流程问题；现在监听
      POST /api/auth/email 的真实响应、等待离开 /login、支持 2FA 识别，
-     并在失败通知里带上明确原因。
+     并在失败通知里带上明确原因；Turnstile 未检测到时打印完整诊断信息。
 """
 
 import os, re, sys, time, random, json, requests, subprocess
@@ -101,10 +102,11 @@ def js(sb, script, default=None, errors=None):
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
 
-# 首次打开页面前注入：捕获 POST /api/auth/email 的真实响应，便于判断登录失败原因
+# 首次打开页面前注入：捕获 POST /api/auth/email 的真实响应，便于判断登录失败原因。
+# 不改动 window.turnstile 本身，避免触发 Cloudflare 的反篡改检测；
+# Turnstile 组件与 token 通过 CDP 穿透 DOM + 官方 getResponse() 获取。
 INIT_HOOK_JS = r"""
 window.__bhAuth = null;
-window.__bhTurnstile = { token: '', widgetIds: [] };
 (function () {
   var origFetch = window.fetch;
   if (typeof origFetch !== 'function') return;
@@ -139,69 +141,27 @@ window.__bhTurnstile = { token: '', widgetIds: [] };
 })();
 """
 
-# 钩子 window.turnstile.render 的 onToken 回调（显式渲染模式没有隐藏域）
-HOOK_TS_JS = r"""
-var ts = window.turnstile;
-if (!ts || typeof ts.render !== 'function' || ts.__bhWrapped) return false;
-window.__bhTurnstile = window.__bhTurnstile || { token: '', widgetIds: [] };
-var origRender = ts.render.bind(ts);
-ts.render = function (container, params) {
-  var p = Object.assign({}, params || {});
-  var origCb = p.callback, origExp = p['expired-callback'], origErr = p['error-callback'];
-  p.callback = function (token) {
-    window.__bhTurnstile.token = token || '';
-    if (typeof origCb === 'function') return origCb(token);
-  };
-  p['expired-callback'] = function () {
-    window.__bhTurnstile.token = '';
-    if (typeof origExp === 'function') return origExp.apply(null, arguments);
-  };
-  p['error-callback'] = function () {
-    window.__bhTurnstile.token = '';
-    if (typeof origErr === 'function') return origErr.apply(null, arguments);
-  };
-  var wid = origRender(container, p);
-  if (wid) window.__bhTurnstile.widgetIds.push(wid);
-  return wid;
-};
-if (typeof ts.reset === 'function') {
-  var origReset = ts.reset.bind(ts);
-  ts.reset = function () {
-    window.__bhTurnstile.token = '';
-    return origReset.apply(null, arguments);
-  };
-}
-ts.__bhWrapped = true;
-return true;
-"""
-
-# Turnstile token：优先取钩子回调，其次 getResponse()（含 widgetId），最后隐藏域
+# Turnstile token：用官方 getResponse()（无参取最后一个 widget，或按 CDP 穿透得到的 widgetId），
+# 最后兜底隐藏域。不修改 Cloudflare 的 API 对象。
 TURNSTILE_TOKEN_JS = r"""
-try { if (window.__bhTurnstile && window.__bhTurnstile.token) return window.__bhTurnstile.token; } catch (e) {}
 try {
   if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
-    var t = window.turnstile.getResponse();
-    if (t) { if (window.__bhTurnstile) window.__bhTurnstile.token = t; return t; }
-    var ids = (window.__bhTurnstile && window.__bhTurnstile.widgetIds) || [];
-    var frames = document.querySelectorAll('iframe[id^="cf-chl-widget-"], iframe[name^="cf-chl-widget-"]');
-    for (var i = 0; i < frames.length; i++) {
-      var id = (frames[i].id || frames[i].name || '').replace(/^cf-chl-widget-/, '');
-      if (id && ids.indexOf(id) === -1) ids.push(id);
+    var wid = window.__bhWidgetId;
+    if (wid) {
+      var candidates = [wid];
+      if (wid.indexOf('cf-chl-widget-') === 0) candidates.push(wid.replace(/^cf-chl-widget-/, ''));
+      for (var i = 0; i < candidates.length; i++) {
+        try { var v = window.turnstile.getResponse(candidates[i]); if (v) return v; } catch (e0) {}
+      }
     }
-    for (var j = 0; j < ids.length; j++) {
-      try {
-        var v = window.turnstile.getResponse(ids[j]);
-        if (v) { window.__bhTurnstile.token = v; return v; }
-      } catch (e2) {}
-    }
+    try { var t = window.turnstile.getResponse(); if (t) return t; } catch (e1) {}
   }
-} catch (e3) {}
+} catch (e2) {}
 var el = document.querySelector('input[name="cf-turnstile-response"]');
 return el ? (el.value || '') : '';
 """
 
 TURNSTILE_EXISTS_JS = r"""
-if (window.__bhTurnstile && window.__bhTurnstile.token) return true;
 return document.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], '
     + 'iframe[id^="cf-chl-widget-"], .cf-turnstile'
@@ -250,14 +210,40 @@ def diag_turnstile_dom(sb, errors=None):
                      + ' src=' + (ifr[i].src || '').slice(0, 90));
         }
         out.push('window.turnstile=' + (typeof window.turnstile)
-                 + ' apiJs=' + !!document.querySelector('script[src*="turnstile/v0/api.js"]')
                  + ' readyState=' + document.readyState);
-        out.push('hookToken=' + (window.__bhTurnstile ? !!window.__bhTurnstile.token : false)
-                 + ' getResponse=' + (function(){ try { return !!window.turnstile.getResponse(); } catch(e){ return 'ERR'; } })());
+        out.push('getResponse=' + (function(){ try { return !!window.turnstile.getResponse(); } catch(e){ return 'ERR'; } })());
+        var alert = document.querySelector('[role="alert"], .alert');
+        if (alert) out.push('page-alert: ' + (alert.innerText || '').slice(0, 160));
+        out.push('auth=' + JSON.stringify(window.__bhAuth || null).slice(0, 220));
         return out.join('\n');
     """, "")
     for line in str(snap).splitlines():
         print("   [diag] " + line)
+    try:
+        cdp_box = turnstile_box_cdp(sb)
+        print(f"   [diag] cdp-pierced Turnstile box: {cdp_box}")
+    except Exception as e:
+        print(f"   [diag] cdp-pierced box failed: {type(e).__name__}: {str(e)[:120]}")
+    try:
+        doc = _cdp_cmd(sb, "DOM.getDocument", {"depth": -1, "pierce": True})
+        rows = []
+
+        def collect(n):
+            if not n:
+                return
+            if str(n.get("nodeName") or "").lower() == "iframe":
+                kv = n.get("attributes") or []
+                a = {str(kv[i]).lower(): kv[i + 1] for i in range(0, len(kv) - 1, 2)}
+                rows.append(f"{a.get('id','')}|{a.get('src','')[:80]}")
+            for c in n.get("children") or []:
+                collect(c)
+            for sh in n.get("shadowRoots") or []:
+                collect(sh)
+
+        collect((doc or {}).get("root"))
+        print(f"   [diag] pierced iframes ({len(rows)}): {rows}")
+    except Exception as e:
+        print(f"   [diag] pierced iframe scan failed: {type(e).__name__}: {str(e)[:120]}")
     if errors:
         for err in errors:
             print("   [diag][exec-error] " + str(err)[:200])
@@ -272,21 +258,90 @@ def maybe_screenshot(sb, prefix="bot_hosting_failed"):
     except Exception as e:
         print(f"⚠️ 截图失败: {e}")
 
+def _cdp_cmd(sb, method, params=None):
+    """兼容 UC 模式 (sb.driver) 与 CDP 模式 (sb.cdp) 发送 CDP 命令。"""
+    try:
+        return sb.driver.execute_cdp_cmd(method, params or {})
+    except Exception:
+        return sb.execute_cdp_cmd(method, params or {})
+
+def turnstile_box_cdp(sb):
+    """通过 CDP DOM.pierce 找到 closed shadow root 里的 Turnstile iframe 视口矩形。"""
+    doc = _cdp_cmd(sb, "DOM.getDocument", {"depth": -1, "pierce": True})
+    root = (doc or {}).get("root")
+    if not root:
+        return None
+    found = [None]
+
+    def walk(node):
+        if found[0]:
+            return
+        attrs = {}
+        kv = node.get("attributes") or []
+        for i in range(0, len(kv) - 1, 2):
+            attrs[str(kv[i]).lower()] = kv[i + 1]
+        name = str(node.get("nodeName") or "").lower()
+        src = attrs.get("src", "")
+        wid = attrs.get("id", "") + " " + attrs.get("name", "")
+        if name == "iframe" and ("challenges.cloudflare.com" in src or "cf-chl-widget-" in wid):
+            found[0] = {"nodeId": node["nodeId"],
+                        "id": attrs.get("id", ""), "name": attrs.get("name", "")}
+            return
+        for child in node.get("children") or []:
+            walk(child)
+        for sh in node.get("shadowRoots") or []:
+            walk(sh)
+        cd = node.get("contentDocument")
+        if isinstance(cd, dict):
+            walk(cd)
+
+    walk(root)
+    if not found[0]:
+        return None
+    box = _cdp_cmd(sb, "DOM.getBoxModel", {"nodeId": found[0]["nodeId"]})
+    model = (box or {}).get("model") or {}
+    quad = model.get("content") or model.get("border")
+    if not quad or len(quad) < 8:
+        return None
+    xs, ys = quad[0::2], quad[1::2]
+    left, top = min(xs), min(ys)
+    w, h = max(xs) - left, max(ys) - top
+    if w < 50 or h < 20:
+        return None
+    widget_id = found[0]["id"] or found[0]["name"] or ""
+    return {
+        "x": round(left), "y": round(top), "w": round(w), "h": round(h),
+        # Turnstile 复选框位于 iframe 左侧约 28px，垂直居中
+        "cx": round(left + min(28, w * 0.1)),
+        "cy": round(top + h / 2),
+        "widgetId": widget_id,
+    }
+
 def install_hooks(sb):
     try:
-        sb.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": INIT_HOOK_JS})
+        _cdp_cmd(sb, "Page.addScriptToEvaluateOnNewDocument", {"source": INIT_HOOK_JS})
     except Exception as e:
         print(f"⚠️ 注入登录响应监听钩子失败（不影响主流程）: {type(e).__name__}: {str(e)[:120]}")
 
-def hook_turnstile_render(sb):
-    return js(sb, HOOK_TS_JS, False)
+def remember_widget_id(sb, box):
+    """把 CDP 穿透拿到的 widgetId 写到页面全局，供 getResponse(widgetId) 使用。"""
+    wid = (box or {}).get("widgetId") or ""
+    if wid:
+        js(sb, f"window.__bhWidgetId = {json.dumps(wid)}; return true;", True)
 
-# Turnstile 组件异步渲染，轮询等待组件出现
+# Turnstile 组件异步渲染，轮询等待组件出现（含 closed shadow root）
 def wait_turnstile_present(sb, timeout=15):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if js(sb, TURNSTILE_EXISTS_JS, False):
             return True
+        try:
+            box = turnstile_box_cdp(sb)
+            if box:
+                remember_widget_id(sb, box)
+                return True
+        except Exception:
+            pass
         time.sleep(1)
     return False
 
@@ -294,24 +349,21 @@ def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
-def _cdp_human_click(sb) -> bool:
+def _cdp_human_click(sb, box=None) -> bool:
     """用视口坐标 + CDP 真人鼠标轨迹点击 Turnstile（不依赖 Xvfb 屏幕偏移）。"""
-    box = js(sb, TS_COORDS_JS, None)
+    if not box:
+        box = turnstile_box_cdp(sb) or js(sb, TS_COORDS_JS, None)
     if not box:
         print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
         diag_turnstile_dom(sb)
         return False
     cx, cy = int(box["cx"]), int(box["cy"])
-    print(f"🖱️ CDP 轨迹点击 Turnstile 视口坐标 ({cx}, {cy})")
+    print(f"🖱️ CDP 轨迹点击 Turnstile 视口坐标 ({cx}, {cy})"
+          + (f" [iframe {box.get('w')}x{box.get('h')}]" if box.get("w") else ""))
 
-    def emit(event, x, y, **extra):
-        payload = {"type": event, "x": float(x), "y": float(y),
-                   "button": "left", "clickCount": 1}
-        payload.update(extra)
-        try:
-            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", payload)
-        except Exception:
-            sb.execute_cdp_cmd("Input.dispatchMouseEvent", payload)
+    emit = lambda event, x, y, **extra: _cdp_cmd(sb, "Input.dispatchMouseEvent", dict(
+        {"type": event, "x": float(x), "y": float(y), "button": "left",
+         "clickCount": 1, "pointerType": "mouse"}, **extra))
 
     sx = cx + random.randint(110, 190)
     sy = cy - random.randint(35, 85)
@@ -329,21 +381,28 @@ def _cdp_human_click(sb) -> bool:
     return True
 
 def click_turnstile(sb) -> bool:
-    """按可靠性依次尝试：UC GUI 真人点击 -> SeleniumBase CDP 点击 -> 自实现 CDP 轨迹点击。"""
-    # 1) SeleniumBase 官方 UC GUI 点击：会定位 iframe 内的 span 复选框并模拟真人鼠标，
-    #    还会在点击期间临时断开 chromedriver 连接，是 Linux + Xvfb 下最稳的方式。
+    """新版 Turnstile 在 closed shadow root 中，优先用 CDP pierce 拿坐标做真人轨迹点击。"""
+    box = None
+    try:
+        box = turnstile_box_cdp(sb)
+    except Exception as e:
+        print(f"⚠️ CDP 穿透定位 Turnstile 失败: {type(e).__name__}: {str(e)[:120]}")
+    if box:
+        print(f"🎯 已通过 CDP 穿透定位 Turnstile iframe: {box}")
+        remember_widget_id(sb, box)
+        return _cdp_human_click(sb, box)
+
+    # 兜底 1：SeleniumBase 官方 UC GUI 点击（适用于 open shadow root 的旧版）
     if not HEADLESS and hasattr(sb, "uc_gui_click_captcha"):
         try:
             print("🖱️ 使用 SeleniumBase uc_gui_click_captcha 点击 Turnstile ...")
             sb.uc_gui_click_captcha(frame="iframe")
-            sb.sleep(2)  # 等待驱动重连
-            if turnstile_token(sb):
-                print("✅ Turnstile 已通过")
+            sb.sleep(2)
             return True
         except Exception as e:
             print(f"⚠️ uc_gui_click_captcha 失败: {type(e).__name__}: {str(e)[:120]}")
 
-    # 2) SeleniumBase CDP 内置 CAPTCHA 点击
+    # 兜底 2：SeleniumBase CDP 内置 CAPTCHA 点击
     cdp = getattr(sb, "cdp", None)
     for name in ("solve_captcha", "click_captcha", "gui_click_captcha"):
         fn = getattr(cdp, name, None)
@@ -356,18 +415,22 @@ def click_turnstile(sb) -> bool:
             except Exception as e:
                 print(f"⚠️ sb.cdp.{name}() 失败: {type(e).__name__}: {str(e)[:120]}")
 
-    # 3) 兜底：自实现 CDP 轨迹点击
+    # 兜底 3：页面 JS 可见坐标
     return _cdp_human_click(sb)
 
 def reset_turnstile(sb):
-    js(sb, "try { if (window.turnstile && window.turnstile.reset) window.turnstile.reset(); } catch(e) {}"
-           "if (window.__bhTurnstile) window.__bhTurnstile.token = ''; return true;", True)
+    js(sb, "try { if (window.turnstile && window.turnstile.reset) {"
+           " if (window.__bhWidgetId) window.turnstile.reset(window.__bhWidgetId);"
+           " else window.turnstile.reset(); } } catch(e) {} return true;", True)
 
 def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
     if turnstile_token(sb):
         print(f"✅ {tag}已自动通过")
         return True
     if not wait_turnstile_present(sb, timeout=15):
+        print(f"❌ {tag}组件未出现")
+        diag_turnstile_dom(sb)
+        maybe_screenshot(sb, "bot_hosting_no_turnstile")
         return bool(turnstile_token(sb))
 
     deadline = time.time() + timeout
@@ -376,7 +439,6 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
         attempt += 1
         print(f"🛡️ {tag} 第 {attempt}/{TURNSTILE_MAX_ATTEMPTS} 次人机验证...")
         sb.sleep(first_wait if attempt == 1 else 1.5)
-        hook_turnstile_render(sb)
         click_turnstile(sb)
 
         poll_end = time.time() + (12 if attempt < TURNSTILE_MAX_ATTEMPTS else 15)
@@ -392,7 +454,6 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
             print("🔄 挑战未通过，重置组件获取新挑战...")
             reset_turnstile(sb)
             sb.sleep(3)
-            hook_turnstile_render(sb)
 
     print(f"❌ {tag}未通过")
     diag_turnstile_dom(sb)
@@ -427,7 +488,6 @@ def login_with_password(sb):
             sb.open(LOGIN_URL)
             sb.wait_for_ready_state_complete()
             sb.sleep(2)
-            hook_turnstile_render(sb)
 
             sb.wait_for_element_visible('input[type="email"]', timeout=20)
             print("📧 填写邮箱...")
@@ -435,7 +495,6 @@ def login_with_password(sb):
             sb.click('form button[type="submit"]')  # Continue with email
             sb.wait_for_element_visible('input[type="password"]', timeout=20)
             sb.sleep(1)
-            hook_turnstile_render(sb)
 
             print("🔑 填写密码...")
             sb.type('input[type="password"]', PASSWORD)
@@ -444,9 +503,12 @@ def login_with_password(sb):
             if wait_turnstile_present(sb, timeout=15):
                 if not handle_turnstile(sb):
                     print("❌ 登录界面的 Turnstile 验证失败，重新加载登录页重试...")
+                    diag_turnstile_dom(sb)
+                    maybe_screenshot(sb, "bot_hosting_turnstile_failed")
                     continue
             else:
                 print("ℹ️ 未检测到 Turnstile")
+                diag_turnstile_dom(sb)
                 if not turnstile_token(sb):
                     print("⚠️ 未获取到 Turnstile token，尝试重新加载登录页...")
                     continue
@@ -652,7 +714,6 @@ def main():
             # 处理弹窗中的 Turnstile
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb):
-                hook_turnstile_render(sb)
                 turnstile_passed = handle_turnstile(sb)
                 if not turnstile_passed:
                     print("❌ Turnstile 验证最终未通过，脚本退出")
