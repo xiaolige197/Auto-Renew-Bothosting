@@ -180,8 +180,42 @@ def build_stealth_js(major: str) -> str:
                     {brand: 'Google Chrome', version: '%MAJOR%'}];
           }, configurable: true
         });
+        if (NavigatorUAData.prototype.getHighEntropyValues) {
+          var origHEV = NavigatorUAData.prototype.getHighEntropyValues;
+          NavigatorUAData.prototype.getHighEntropyValues = function (hints) {
+            return origHEV.apply(this, arguments).then(function (v) {
+              try {
+                v.platform = 'Windows';
+                v.platformVersion = '10.0.0';
+                v.architecture = 'x86';
+                v.bitness = '64';
+                v.model = '';
+                v.uaFullVersion = v.uaFullVersion || '%MAJOR%.0.0.0';
+                v.fullVersionList = [
+                  {brand: 'Not?A_Brand', version: '24.0.0.0'},
+                  {brand: 'Chromium', version: '%MAJOR%.0.0.0'},
+                  {brand: 'Google Chrome', version: '%MAJOR%.0.0.0'}
+                ];
+              } catch (e) {}
+              return v;
+            });
+          };
+        }
       } catch (e) {}
     }
+    try {
+      if (window.screen && screen.width < 1600) {
+        Object.defineProperty(Screen.prototype, 'width', {get: function () { return 1920; }, configurable: true});
+        Object.defineProperty(Screen.prototype, 'height', {get: function () { return 1080; }, configurable: true});
+        Object.defineProperty(Screen.prototype, 'availWidth', {get: function () { return 1920; }, configurable: true});
+        Object.defineProperty(Screen.prototype, 'availHeight', {get: function () { return 1040; }, configurable: true});
+      }
+    } catch (e) {}
+    try {
+      Object.defineProperty(Navigator.prototype, 'languages', {
+        get: function () { return ['en-US', 'en']; }, configurable: true
+      });
+    } catch (e) {}
     var vendor = 'Google Inc. (NVIDIA)';
     var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB Direct3D11 vs_5_0 ps_5_0, D3D11)';
     function patch(proto) {
@@ -681,7 +715,11 @@ def login_with_password(sb):
     for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
         print(f"🌐 访问 {LOGIN_URL} (第 {attempt}/{LOGIN_MAX_ATTEMPTS} 次)")
         try:
-            sb.open(LOGIN_URL)
+            # 页面加载时断开 chromedriver（UC 模式推荐做法），避免 Turnstile 脚本加载时检测到 CDP
+            if hasattr(sb, "uc_open_with_reconnect") and not HEADLESS:
+                sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+            else:
+                sb.open(LOGIN_URL)
             sb.wait_for_ready_state_complete()
             sb.sleep(2)
             apply_timezone(sb, BROWSER_TIMEZONE)
@@ -690,7 +728,11 @@ def login_with_password(sb):
             sb.wait_for_element_visible('input[type="email"]', timeout=20)
             print("📧 填写邮箱...")
             sb.type('input[type="email"]', EMAIL)
-            sb.click('form button[type="submit"]')  # Continue with email
+            # 点击 Continue 时也先断开驱动，让密码步骤和 Turnstile 脚本在无 CDP 连接时加载
+            if hasattr(sb, "uc_click") and not HEADLESS:
+                sb.uc_click('form button[type="submit"]', reconnect_time=4)
+            else:
+                sb.click('form button[type="submit"]')  # Continue with email
             sb.wait_for_element_visible('input[type="password"]', timeout=20)
             sb.sleep(1)
 
@@ -863,7 +905,8 @@ def main():
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
     # 软件 WebGL：Xvfb/无 GPU 环境下默认没有 WebGL，是 Turnstile 的明显自动化特征
-    chromium_args = ["--enable-unsafe-swiftshader"]
+    chromium_args = ["--enable-unsafe-swiftshader",
+                     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
     extra_args = (os.environ.get("EXTRA_CHROMIUM_ARGS") or "").strip()
     if extra_args:
         chromium_args.extend(a.strip() for a in extra_args.split(",") if a.strip())
