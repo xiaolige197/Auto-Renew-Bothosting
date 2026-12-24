@@ -31,8 +31,17 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
           curl.exe -sL https://main.ssss.nyc.mn/setup_proxy.sh -o setup_proxy.sh
+          mkdir -p .bin
+          printf '#!/usr/bin/env bash\nexec curl.exe "$@"\n' > .bin/curl
+          chmod +x .bin/curl
+          export PATH="$PWD/.bin:/c/ProgramData/chocolatey/bin:$PATH"
           bash setup_proxy.sh || true
+          if [ ! -f sing-box-config.json ]; then
+            echo "::error::sing-box-config.json 生成失败"
+            exit 1
+          fi
           ls -l sing-box-config.json
+
 
       - name: 🚀 启动 Windows 版 sing-box 并运行续期
         shell: pwsh
