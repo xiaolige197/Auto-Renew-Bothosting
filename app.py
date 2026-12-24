@@ -151,14 +151,15 @@ window.__bhAuth = null;
 })();
 """
 
-# 指纹伪装（只改纯 JS 侧、不会与 HTTP 头冲突的信号）：
-#  - Xvfb 下 WebGL 渲染器是 SwiftShader、硬件并发/内存偏低、屏幕 1280x1024，容易被风控；
-#  - 不改 UA / navigator.platform / userAgentData：Chrome 的 --user-agent 不会同步
-#    Sec-CH-UA-Platform 请求头（实测仍为 "Linux"），改 JS 反而造成头与页面矛盾。
+# 指纹伪装：与 CDP Emulation.setUserAgentOverride（Windows UA + 客户端提示头）保持一致，
+# 把 Xvfb 下 SwiftShader WebGL、低硬件并发、1280x1024 屏幕、空音频设备等信号替换为常见 Windows 桌面值。
 def build_stealth_js(major: str) -> str:
     return r"""
 (function () {
   try {
+    Object.defineProperty(Navigator.prototype, 'platform', {
+      get: function () { return 'Win32'; }, configurable: true
+    });
     Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {
       get: function () { return 8; }, configurable: true
     });
@@ -179,7 +180,7 @@ def build_stealth_js(major: str) -> str:
       });
     } catch (e) {}
     var vendor = 'Google Inc. (NVIDIA)';
-    var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 535.104.05)';
+    var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB Direct3D11 vs_5_0 ps_5_0, D3D11)';
     function patch(proto) {
       if (!proto || !proto.getParameter) return;
       var orig = proto.getParameter;
@@ -458,10 +459,37 @@ def apply_page_hooks(sb):
         ua = js(sb, "return navigator.userAgent;", "") or ""
         m = re.search(r"Chrome/(\d+)", ua)
         major = m.group(1) if m else "131"
+        # 关键：页面加载后用 CDP Emulation.setUserAgentOverride 带 userAgentMetadata，
+        # 它会同时改 UA、navigator.platform、userAgentData 和 Sec-CH-UA-* 请求头，
+        # 且对后续导航/子框架请求持续生效（--user-agent 启动参数只改 UA，头会露馅）。
+        ver_major = f"{major}.0.0.0"
+        _cdp_cmd(sb, "Emulation.setUserAgentOverride", {
+            "userAgent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          f"(KHTML, like Gecko) Chrome/{ver_major} Safari/537.36"),
+            "platform": "Win32",
+            "acceptLanguage": "en-US,en;q=0.9",
+            "userAgentMetadata": {
+                "brands": [
+                    {"brand": "Not?A_Brand", "version": "24"},
+                    {"brand": "Chromium", "version": major},
+                    {"brand": "Google Chrome", "version": major},
+                ],
+                "fullVersionList": [
+                    {"brand": "Not?A_Brand", "version": "24.0.0.0"},
+                    {"brand": "Chromium", "version": ver_major},
+                    {"brand": "Google Chrome", "version": ver_major},
+                ],
+                "platform": "Windows",
+                "platformVersion": "10.0.0",
+                "architecture": "x86",
+                "model": "",
+                "mobile": False,
+            },
+        })
         js(sb, build_stealth_js(major), None)
-        print(f"🎭 已注入 JS 指纹伪装 (WebGL=NVIDIA-Linux, hc/dm=8, 屏幕=1920x1080, languages=en-US/en, Chrome {major})")
+        print(f"🎭 已伪装为 Windows Chrome {major} (CDP UA/头一致 + WebGL=NVIDIA + hc/dm=8 + 屏幕 1920x1080)")
     except Exception as e:
-        print(f"⚠️ 注入指纹伪装脚本失败: {type(e).__name__}: {str(e)[:120]}")
+        print(f"⚠️ 注入指纹伪装失败: {type(e).__name__}: {str(e)[:120]}")
 
 def detect_chrome_major() -> str:
     """启动前探测本机 Chrome 主版本，用于构造匹配的 Windows UA。"""
