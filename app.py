@@ -13,8 +13,10 @@ Bot-hosting.net 免费容器自动续期（SeleniumBase UC 模式）
      不修改 window.turnstile 对象，避免触发 Cloudflare 反篡改检测。
   2. 旧版用 xdotool 按估算的屏幕坐标猛点同一位置（无真人鼠标轨迹、坐标
      在 Xvfb 下容易偏移），会被 Cloudflare 判定为自动化并反复使挑战失效。
-     现在用 CDP Input.dispatchMouseEvent 按视口坐标发送带抖动的真人轨迹点击；
-     每次失败后 reset 组件获取新挑战，最多 3 次。
+     现在先 CDP 穿透拿到精确视口坐标，换算成屏幕坐标后按 UC 模式标准做法：
+     断开 chromedriver -> PyAutoGUI 系统级鼠标点击 -> 重连；点击期间没有
+     CDP/WebDriver 连接，不会触发 Turnstile 的 600010 挑战失败。
+     headless 模式兜底用 CDP Input 轨迹点击。每次失败后 reset 组件换新挑战。
   3. 旧版提交后直接 sb.open('/dash/billings')，把登录失败导致的
      '?error=disconnect' 重定向误判成登录流程问题；现在监听
      POST /api/auth/email 的真实响应、等待离开 /login、支持 2FA 识别，
@@ -188,7 +190,7 @@ function findIframe(root) {
 var hit = findIframe(document);
 if (!hit) return null;
 var r = hit.getBoundingClientRect();
-var offsetX = Math.min(28, Math.round(r.width * 0.1));
+var offsetX = Math.min(24, Math.round(r.width * 0.08));
 return {
   cx: Math.round(r.left + offsetX),
   cy: Math.round(r.top + r.height / 2),
@@ -258,6 +260,25 @@ def maybe_screenshot(sb, prefix="bot_hosting_failed"):
     except Exception as e:
         print(f"⚠️ 截图失败: {e}")
 
+def capture_widget_screenshot(sb, prefix="turnstile_widget"):
+    """用 CDP 截取 Turnstile 组件区域，便于判断是未点击、验证中还是报错状态。"""
+    try:
+        box = turnstile_box_cdp(sb)
+        if not box:
+            return
+        clip = {"x": max(0, box["x"] - 5), "y": max(0, box["y"] - 5),
+                "width": box["w"] + 10, "height": box["h"] + 10, "scale": 1}
+        r = _cdp_cmd(sb, "Page.captureScreenshot", {"format": "png", "clip": clip})
+        data = (r or {}).get("data")
+        if data:
+            import base64
+            path = f"{prefix}_{int(time.time())}.png"
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(data))
+            print(f"📸 已保存 Turnstile 组件截图: {path}")
+    except Exception as e:
+        print(f"⚠️ 组件截图失败: {type(e).__name__}: {str(e)[:120]}")
+
 def _cdp_cmd(sb, method, params=None):
     """兼容 UC 模式 (sb.driver) 与 CDP 模式 (sb.cdp) 发送 CDP 命令。"""
     try:
@@ -311,8 +332,8 @@ def turnstile_box_cdp(sb):
     widget_id = found[0]["id"] or found[0]["name"] or ""
     return {
         "x": round(left), "y": round(top), "w": round(w), "h": round(h),
-        # Turnstile 复选框位于 iframe 左侧约 28px，垂直居中
-        "cx": round(left + min(28, w * 0.1)),
+        # Turnstile 复选框位于 iframe 内 x≈10..37, y≈19..46（300x65 标准尺寸），中心约 (24, 32.5)
+        "cx": round(left + min(24, w * 0.08)),
         "cy": round(top + h / 2),
         "widgetId": widget_id,
     }
@@ -349,8 +370,67 @@ def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
+def viewport_to_screen(sb, vx, vy):
+    """把视口 CSS 坐标换算成屏幕坐标（用于 PyAutoGUI 系统级鼠标）。"""
+    info = js(sb, r"""
+        return {
+          sx: (window.screenX || 0), sy: (window.screenY || 0),
+          ow: window.outerWidth || 0, oh: window.outerHeight || 0,
+          iw: window.innerWidth || 0, ih: window.innerHeight || 0
+        };
+    """, {}) or {}
+    sx = float(info.get("sx") or 0)
+    sy = float(info.get("sy") or 0)
+    ow = float(info.get("ow") or 0)
+    oh = float(info.get("oh") or 0)
+    iw = float(info.get("iw") or 0)
+    ih = float(info.get("ih") or 0)
+    left_border = max(0.0, (ow - iw) / 2.0)
+    top_bar = max(0.0, oh - ih)
+    return int(round(vx + sx + left_border)), int(round(vy + sy + top_bar))
+
+def _gui_click(sb, box) -> bool:
+    """UC 模式标准做法：断开 chromedriver -> PyAutoGUI 系统级鼠标点击 -> 重连。
+    点击时没有 CDP/WebDriver 连接，Turnstile 不会因为检测到自动化连接而报 600010。"""
+    if HEADLESS:
+        return False
+    sx, sy = viewport_to_screen(sb, box["cx"], box["cy"])
+    print(f"🖱️ PyAutoGUI 屏幕坐标点击 Turnstile ({sx}, {sy})")
+    disconnected = False
+    try:
+        try:
+            if hasattr(sb.driver, "disconnect"):
+                sb.driver.disconnect()
+                disconnected = True
+                time.sleep(0.4)
+        except Exception as e:
+            print(f"⚠️ 断开驱动失败（继续尝试点击）: {type(e).__name__}: {str(e)[:100]}")
+        try:
+            import pyautogui
+        except ImportError:
+            try:
+                from seleniumbase.core.browser_launcher import install_pyautogui_if_missing
+                install_pyautogui_if_missing(sb.driver)
+            except Exception:
+                pass
+            import pyautogui
+        pyautogui.moveTo(sx, sy, 0.32, pyautogui.easeOutQuad)
+        time.sleep(0.06)
+        pyautogui.click(x=sx, y=sy)
+        time.sleep(0.5)
+        return True
+    except Exception as e:
+        print(f"⚠️ PyAutoGUI 点击失败: {type(e).__name__}: {str(e)[:120]}")
+        return False
+    finally:
+        if disconnected:
+            try:
+                sb.driver.reconnect(2)
+            except Exception as e:
+                print(f"⚠️ 驱动重连失败: {type(e).__name__}: {str(e)[:120]}")
+
 def _cdp_human_click(sb, box=None) -> bool:
-    """用视口坐标 + CDP 真人鼠标轨迹点击 Turnstile（不依赖 Xvfb 屏幕偏移）。"""
+    """用视口坐标 + CDP 真人鼠标轨迹点击 Turnstile（headless 兜底）。"""
     if not box:
         box = turnstile_box_cdp(sb) or js(sb, TS_COORDS_JS, None)
     if not box:
@@ -381,7 +461,7 @@ def _cdp_human_click(sb, box=None) -> bool:
     return True
 
 def click_turnstile(sb) -> bool:
-    """新版 Turnstile 在 closed shadow root 中，优先用 CDP pierce 拿坐标做真人轨迹点击。"""
+    """新版 Turnstile 在 closed shadow root 中：CDP 穿透定位 -> 断开驱动 + PyAutoGUI 点击。"""
     box = None
     try:
         box = turnstile_box_cdp(sb)
@@ -390,6 +470,10 @@ def click_turnstile(sb) -> bool:
     if box:
         print(f"🎯 已通过 CDP 穿透定位 Turnstile iframe: {box}")
         remember_widget_id(sb, box)
+        # 首选：UC 模式标准做法（断开 chromedriver 后用 PyAutoGUI 系统级点击）
+        if not HEADLESS and _gui_click(sb, box):
+            return True
+        # 兜底：CDP 轨迹点击（headless 或 PyAutoGUI 不可用）
         return _cdp_human_click(sb, box)
 
     # 兜底 1：SeleniumBase 官方 UC GUI 点击（适用于 open shadow root 的旧版）
@@ -457,6 +541,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=3) -> bool:
 
     print(f"❌ {tag}未通过")
     diag_turnstile_dom(sb)
+    capture_widget_screenshot(sb)
     maybe_screenshot(sb)
     return False
 
